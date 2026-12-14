@@ -3,6 +3,9 @@
 #include "log.h"
 
 #include <d3d11_4.h>
+#include <d3dcompiler.h>
+
+#include <cstring>
 
 namespace pd {
 
@@ -49,6 +52,68 @@ std::vector<FoundOutput> enumerate() {
 		}
 	}
 	return list;
+}
+
+// HDR 下 Windows 把 SDR 内容的白色放在“SDR 内容亮度”滑块对应的亮度上。
+// 返回该白色在 scRGB 里的值（1.0 = 80 尼特），取不到返回 0
+float querySdrWhite(const wchar_t *gdiDeviceName) {
+	UINT32 pathCount = 0, modeCount = 0;
+	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
+		return 0;
+	std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+	std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(),
+	                       nullptr) != ERROR_SUCCESS)
+		return 0;
+	for (UINT32 i = 0; i < pathCount; ++i) {
+		const auto &p = paths[i];
+		DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+		source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+		source.header.size = sizeof(source);
+		source.header.adapterId = p.sourceInfo.adapterId;
+		source.header.id = p.sourceInfo.id;
+		if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+		    wcscmp(source.viewGdiDeviceName, gdiDeviceName) != 0)
+			continue;
+		DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
+		white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+		white.header.size = sizeof(white);
+		white.header.adapterId = p.targetInfo.adapterId;
+		white.header.id = p.targetInfo.id;
+		// SDRWhiteLevel 以 1000 表示 80 尼特
+		if (DisplayConfigGetDeviceInfo(&white.header) == ERROR_SUCCESS && white.SDRWhiteLevel > 0)
+			return float(white.SDRWhiteLevel) / 1000.0f;
+	}
+	return 0;
+}
+
+// 全屏三角形；像素着色器按像素读取 FP16 画面，除以 SDR 白色，截断到 [0,1]，再做 sRGB 编码。
+// Windows 在 HDR 下按分段 sRGB 曲线把 SDR 内容转成线性，这里用同一条曲线转回去，
+// SDR 界面的像素值能原样还原；超过 SDR 白色的 HDR 高光会被截掉
+const char *kHdrShader = R"(
+float4 vs(uint id : SV_VertexID) : SV_Position {
+	float2 t = float2((id << 1) & 2, id & 2);
+	return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+cbuffer Params : register(b0) { float invWhite; float3 pad; }
+Texture2D<float4> tex : register(t0);
+float4 ps(float4 pos : SV_Position) : SV_Target {
+	float3 c = saturate(tex.Load(int3(pos.xy, 0)).rgb * invWhite);
+	float3 s = c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+	return float4(s, 1);
+}
+)";
+
+ComPtr<ID3DBlob> compileHdr(const char *entry, const char *target) {
+	ComPtr<ID3DBlob> code, errors;
+	HRESULT hr = D3DCompile(kHdrShader, strlen(kHdrShader), "hdr", nullptr, nullptr, entry, target,
+	                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+	if (FAILED(hr)) {
+		log("HDR 转换着色器编译失败 {}: {}", hexhr(hr),
+		    errors ? static_cast<const char *>(errors->GetBufferPointer()) : "");
+		return nullptr;
+	}
+	return code;
 }
 } // namespace
 
@@ -109,7 +174,8 @@ bool DesktopCapture::reopenDuplication() {
 	HRESULT hr = E_FAIL;
 	ComPtr<IDXGIOutput5> out5;
 	if (SUCCEEDED(mOutput.As(&out5))) {
-		const DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+		// HDR 桌面是 FP16，列出 FP16 就能拿到原始画面自己转换；SDR 桌面仍然给 BGRA8
+		const DXGI_FORMAT formats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
 		hr = out5->DuplicateOutput1(mDevice.Get(), 0, ARRAYSIZE(formats), formats, &mDup);
 	}
 	if (!mDup) {
@@ -132,13 +198,20 @@ bool DesktopCapture::reopenDuplication() {
 
 void DesktopCapture::release() {
 	mDup.Reset();
+	mFrameRtv.Reset();
 	mFrame.Reset();
+	mHdrSrv.Reset();
+	mHdrFrame.Reset();
+	mHdr = false;
 	mPointer = PointerState{};
 }
 
 void DesktopCapture::close() {
-	mDup.Reset();
-	mFrame.Reset();
+	release();
+	mHdrParams.Reset();
+	mHdrPs.Reset();
+	mHdrVs.Reset();
+	mSdrWhiteUploaded = 0;
 	mContext.Reset();
 	mDevice.Reset();
 	mOutput.Reset();
@@ -190,34 +263,170 @@ DesktopCapture::Result DesktopCapture::acquire(UINT timeoutMs, int64_t &presentQ
 		if (SUCCEEDED(resource.As(&tex))) {
 			D3D11_TEXTURE2D_DESC src{};
 			tex->GetDesc(&src);
+			const bool hdr = src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+			if (hdr != mHdr) {
+				mHdr = hdr;
+				if (hdr) {
+					updateSdrWhite(true);
+					log("显示器开着 HDR，自己把画面转成 SDR，SDR 白色 {} 尼特", int(mSdrWhite * 80 + 0.5f));
+				} else {
+					mHdrSrv.Reset();
+					mHdrFrame.Reset();
+				}
+			}
+			// 交给后面（指针叠加、转 NV12）的始终是 8 位画面
+			const DXGI_FORMAT frameFormat = hdr ? DXGI_FORMAT_B8G8R8A8_UNORM : src.Format;
 			D3D11_TEXTURE2D_DESC cur{};
 			if (mFrame)
 				mFrame->GetDesc(&cur);
 			if (!mFrame || cur.Width != src.Width || cur.Height != src.Height ||
-			    cur.Format != src.Format) {
+			    cur.Format != frameFormat) {
 				D3D11_TEXTURE2D_DESC d{};
 				d.Width = src.Width;
 				d.Height = src.Height;
 				d.MipLevels = 1;
 				d.ArraySize = 1;
-				d.Format = src.Format;
+				d.Format = frameFormat;
 				d.SampleDesc.Count = 1;
 				d.Usage = D3D11_USAGE_DEFAULT;
 				d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+				mFrameRtv.Reset();
 				mFrame.Reset();
 				hr = mDevice->CreateTexture2D(&d, nullptr, &mFrame);
 				if (FAILED(hr))
 					log("创建画面纹理失败 {}", hexhr(hr));
 			}
 			if (mFrame) {
-				mContext->CopyResource(mFrame.Get(), tex.Get());
-				presentQpc = info.LastPresentTime.QuadPart;
-				result = Result::Frame;
+				bool ok = true;
+				if (hdr)
+					ok = convertHdr(tex.Get(), src);
+				else
+					mContext->CopyResource(mFrame.Get(), tex.Get());
+				if (ok) {
+					presentQpc = info.LastPresentTime.QuadPart;
+					result = Result::Frame;
+				}
 			}
 		}
 	}
 	mDup->ReleaseFrame();
 	return result;
+}
+
+void DesktopCapture::updateSdrWhite(bool force) {
+	// 用户随时可能拖“SDR 内容亮度”滑块，而桌面复制不会因此中断，所以隔一秒查一次
+	const ULONGLONG now = GetTickCount64();
+	if (!force && now - mSdrWhiteCheckedAt < 1000)
+		return;
+	mSdrWhiteCheckedAt = now;
+	DXGI_OUTPUT_DESC od{};
+	if (!mOutput || FAILED(mOutput->GetDesc(&od)))
+		return;
+	const float white = querySdrWhite(od.DeviceName);
+	if (white <= 0) {
+		if (force)
+			log("读取 SDR 白色亮度失败，按 80 尼特处理");
+		return;
+	}
+	if (!force && white != mSdrWhite)
+		log("SDR 白色亮度变为 {} 尼特", int(white * 80 + 0.5f));
+	mSdrWhite = white;
+}
+
+bool DesktopCapture::initHdrPipeline() {
+	if (mHdrPs)
+		return true;
+	auto vs = compileHdr("vs", "vs_4_0");
+	auto ps = compileHdr("ps", "ps_4_0");
+	if (!vs || !ps)
+		return false;
+	HRESULT hr = mDevice->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr,
+	                                         &mHdrVs);
+	if (SUCCEEDED(hr))
+		hr = mDevice->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &mHdrPs);
+	D3D11_BUFFER_DESC bd{};
+	bd.ByteWidth = 16;
+	bd.Usage = D3D11_USAGE_DEFAULT;
+	bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+	if (SUCCEEDED(hr))
+		hr = mDevice->CreateBuffer(&bd, nullptr, &mHdrParams);
+	if (FAILED(hr)) {
+		log("HDR 转换初始化失败 {}", hexhr(hr));
+		mHdrVs.Reset();
+		mHdrPs.Reset();
+		mHdrParams.Reset();
+		return false;
+	}
+	mSdrWhiteUploaded = 0;
+	return true;
+}
+
+bool DesktopCapture::convertHdr(ID3D11Texture2D *src, const D3D11_TEXTURE2D_DESC &desc) {
+	if (!initHdrPipeline())
+		return false;
+	HRESULT hr = S_OK;
+	// 桌面复制给的纹理不一定能当着色器输入，先复制一份
+	D3D11_TEXTURE2D_DESC cur{};
+	if (mHdrFrame)
+		mHdrFrame->GetDesc(&cur);
+	if (!mHdrFrame || cur.Width != desc.Width || cur.Height != desc.Height) {
+		D3D11_TEXTURE2D_DESC d{};
+		d.Width = desc.Width;
+		d.Height = desc.Height;
+		d.MipLevels = 1;
+		d.ArraySize = 1;
+		d.Format = desc.Format;
+		d.SampleDesc.Count = 1;
+		d.Usage = D3D11_USAGE_DEFAULT;
+		d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		mHdrSrv.Reset();
+		mHdrFrame.Reset();
+		hr = mDevice->CreateTexture2D(&d, nullptr, &mHdrFrame);
+		if (SUCCEEDED(hr))
+			hr = mDevice->CreateShaderResourceView(mHdrFrame.Get(), nullptr, &mHdrSrv);
+		if (FAILED(hr)) {
+			log("创建 HDR 画面纹理失败 {}", hexhr(hr));
+			mHdrSrv.Reset();
+			mHdrFrame.Reset();
+			return false;
+		}
+	}
+	if (!mFrameRtv) {
+		hr = mDevice->CreateRenderTargetView(mFrame.Get(), nullptr, &mFrameRtv);
+		if (FAILED(hr)) {
+			log("创建画面渲染目标失败 {}", hexhr(hr));
+			return false;
+		}
+	}
+	mContext->CopyResource(mHdrFrame.Get(), src);
+
+	updateSdrWhite(false);
+	if (mSdrWhite != mSdrWhiteUploaded) {
+		const float params[4] = {1.0f / mSdrWhite, 0, 0, 0};
+		mContext->UpdateSubresource(mHdrParams.Get(), 0, nullptr, params, 0, 0);
+		mSdrWhiteUploaded = mSdrWhite;
+	}
+
+	// 指针绘制也用这个上下文，它每次会设好自己要的全部状态；这里同样把用到的状态都设一遍
+	D3D11_VIEWPORT vp{0, 0, float(desc.Width), float(desc.Height), 0, 1};
+	ID3D11RenderTargetView *rtv = mFrameRtv.Get();
+	ID3D11ShaderResourceView *srv = mHdrSrv.Get();
+	mContext->OMSetRenderTargets(1, &rtv, nullptr);
+	mContext->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+	mContext->RSSetViewports(1, &vp);
+	mContext->RSSetState(nullptr);
+	mContext->IASetInputLayout(nullptr);
+	mContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	mContext->VSSetShader(mHdrVs.Get(), nullptr, 0);
+	mContext->PSSetShader(mHdrPs.Get(), nullptr, 0);
+	mContext->PSSetConstantBuffers(0, 1, mHdrParams.GetAddressOf());
+	mContext->PSSetShaderResources(0, 1, &srv);
+	mContext->Draw(3, 0);
+
+	ID3D11ShaderResourceView *nullSrv = nullptr;
+	mContext->PSSetShaderResources(0, 1, &nullSrv);
+	mContext->OMSetRenderTargets(0, nullptr, nullptr);
+	return true;
 }
 
 bool Nv12Converter::init(ID3D11Device *device, ID3D11DeviceContext *context, int inW, int inH,

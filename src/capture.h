@@ -66,13 +66,30 @@ public:
 	std::string adapterName;
 
 private:
+	// HDR 显示器：桌面是 FP16 线性 scRGB，自己转成 8 位 sRGB 写进 mFrame。
+	// 系统自带的 FP16→BGRA8 转换不考虑“SDR 内容亮度”，画面会发灰发白
+	bool convertHdr(ID3D11Texture2D *src, const D3D11_TEXTURE2D_DESC &desc);
+	bool initHdrPipeline();
+	void updateSdrWhite(bool force);
+
 	ComPtr<IDXGIAdapter1> mAdapter;
 	ComPtr<IDXGIOutput> mOutput;
 	ComPtr<ID3D11Device> mDevice;
 	ComPtr<ID3D11DeviceContext> mContext;
 	ComPtr<IDXGIOutputDuplication> mDup;
 	ComPtr<ID3D11Texture2D> mFrame;
+	ComPtr<ID3D11RenderTargetView> mFrameRtv;
 	PointerState mPointer;
+
+	bool mHdr = false; // 上一帧是不是 FP16
+	ComPtr<ID3D11Texture2D> mHdrFrame;
+	ComPtr<ID3D11ShaderResourceView> mHdrSrv;
+	ComPtr<ID3D11VertexShader> mHdrVs;
+	ComPtr<ID3D11PixelShader> mHdrPs;
+	ComPtr<ID3D11Buffer> mHdrParams;
+	float mSdrWhite = 1.0f; // SDR 白色在 scRGB 里的值（1.0 = 80 尼特）
+	float mSdrWhiteUploaded = 0.0f;
+	ULONGLONG mSdrWhiteCheckedAt = 0;
 };
 
 // 用 D3D11 视频处理器把 BGRA 转成 NV12（BT.709 有限范围），需要时顺便缩放
