@@ -11,7 +11,7 @@ constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kQuitMessage = WM_APP + 2;
 constexpr UINT kTooltipMessage = WM_APP + 3;
 constexpr UINT kIconId = 1;
-enum MenuId : UINT { kMenuPair = 1, kMenuLogs, kMenuExit };
+enum MenuId : UINT { kMenuPair = 1, kMenuLogs, kMenuAutoStart, kMenuExit };
 } // namespace
 
 bool Tray::create(HINSTANCE instance, Callbacks callbacks) {
@@ -89,6 +89,9 @@ void Tray::showMenu() {
 	HMENU menu = CreatePopupMenu();
 	AppendMenuW(menu, MF_STRING, kMenuPair, L"手机扫码连接…");
 	AppendMenuW(menu, MF_STRING, kMenuLogs, L"打开日志文件夹");
+	const bool autoStart = mCallbacks.autoStart && mCallbacks.autoStart();
+	if (mCallbacks.onSetAutoStart)
+		AppendMenuW(menu, MF_STRING | (autoStart ? MF_CHECKED : MF_UNCHECKED), kMenuAutoStart, L"开机自动启动");
 	AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 	AppendMenuW(menu, MF_STRING, kMenuExit, L"退出 PocketDesk");
 	SetMenuDefaultItem(menu, kMenuPair, FALSE);
@@ -102,6 +105,8 @@ void Tray::showMenu() {
 		mCallbacks.onPair();
 	else if (cmd == kMenuLogs && mCallbacks.onOpenLogs)
 		mCallbacks.onOpenLogs();
+	else if (cmd == kMenuAutoStart && mCallbacks.onSetAutoStart)
+		mCallbacks.onSetAutoStart(!autoStart);
 	else if (cmd == kMenuExit) {
 		if (mCallbacks.onExit)
 			mCallbacks.onExit();

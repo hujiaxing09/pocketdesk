@@ -13,6 +13,9 @@ public:
 		std::function<void()> onPair;     // 手机扫码连接
 		std::function<void()> onOpenLogs; // 打开日志文件夹
 		std::function<void()> onExit;
+		// 开机自动启动；只有装成系统服务时才设置，不设置就不显示这一项
+		std::function<bool()> autoStart;           // 现在是不是打开的
+		std::function<void(bool)> onSetAutoStart;
 	};
 
 	bool create(HINSTANCE instance, Callbacks callbacks);

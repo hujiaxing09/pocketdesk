@@ -129,6 +129,7 @@ Sunshine 是游戏串流服务器，MoonlightWeb 在电脑上跑一个 Moonlight
 - **切桌面**：锁屏和 UAC 显示在 Winlogon 桌面上，只有 SYSTEM 能进去。截屏线程在重建桌面复制前、注入输入失败时，把线程切到当前接收输入的桌面（`OpenInputDesktop` + `SetThreadDesktop`，即 Sunshine 的 `syncThreadDesktop`）再试。SYSTEM 权限也顺带解决了“操作不了管理员权限窗口”（UIPI）。
 - **以用户身份打开**：程序是 SYSTEM，托盘里“扫码连接”“打开日志文件夹”用 `WTSQueryUserToken` 拿到登录用户的令牌，以用户身份打开浏览器和资源管理器。托盘窗口放行资源管理器发来的托盘消息（`ChangeWindowMessageFilterEx`），否则高权限窗口收不到点击。
 - **退出和恢复**：托盘里点退出时，程序以退出码 3 结束，服务随之停止（下次开机自动启动）；从开始菜单打开 PocketDesk 会重新启动服务（安装时给了已登录用户启动服务的权限）并打开配对页。已经在运行时，从开始菜单打开只会打开配对页。
+- **开机自动启动**：托盘菜单里的开关（只有服务启动的那份才显示）改的是服务的启动类型：自动 / 手动。安装时给 SYSTEM 加了修改服务配置的权限（`DC`），否则 `--agent` 改不了；升级时 `--install` 保留手动。Windows 的“快速启动”关机时只注销用户、服务随内核一起休眠，开机后手动类型的服务也会接着运行，所以关掉时服务要自己停下：发现刚从休眠恢复（`GetTickCount64` 和 `QueryUnbiasedInterruptTime` 的差变大），而休眠前已经没有用户登录，就停止。
 - **IP 变化**：开机时网络可能还没连上。程序每 5 秒检查一次本机 IP，变了就以退出码 4 结束，服务立即重启它，证书和二维码随之更新。
 - **安装包**：Inno Setup 7（`installer/pocketdesk.iss`，`installer/build.ps1` 一步构建，输出 `dist/PocketDesk-<版本>-setup.exe`）。向导可以选安装位置，数据在安装位置下的 `data`。安装包只复制文件，其余由 `pocketdesk.exe --install` 做：注册并启动服务（自动启动，服务进程意外退出 5 秒后重启）、添加防火墙规则（按程序放行，所有网络类型）、收紧文件夹权限。升级前先停服务。
 - **权限**：程序以 SYSTEM 运行，普通用户如果能改程序文件夹，换掉 exe 就能拿到 SYSTEM 权限。所以安装时把程序文件夹设为只有 SYSTEM 和管理员能改；`data`（根证书私钥、授权记录）只有 SYSTEM 和管理员能读；`data\logs` 普通用户可以看。

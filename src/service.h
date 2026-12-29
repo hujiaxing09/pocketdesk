@@ -8,7 +8,7 @@ namespace pd::service {
 // 这样锁屏、UAC 弹窗、开机还没登录时也能截屏和操作。程序退出或会话切换时重新启动它。
 
 // 程序（--agent）退出码，告诉服务接下来怎么做
-constexpr int kExitUserQuit = 3; // 用户在托盘里点了退出：服务也停下，直到下次开机或再次打开 PocketDesk
+constexpr int kExitUserQuit = 3; // 用户在托盘里点了退出：服务也停下，直到再次打开 PocketDesk（或下次开机自动启动）
 constexpr int kExitRestart = 4;  // 需要立即重启（例如 IP 变了，要重新签证书）
 
 // --service：由服务管理器调用
@@ -25,5 +25,10 @@ enum class State { NotInstalled, Stopped, Running, Pending };
 State stateFor(const std::filesystem::path &exe);
 // 普通用户也能启动（安装时给了交互式用户启动权限）
 bool start();
+
+// 开机自动启动（服务的启动类型：自动 / 手动）。关掉后要从开始菜单打开 PocketDesk 才会运行。
+bool autoStart();
+// 需要 SYSTEM（托盘所在的 --agent 进程）或管理员权限
+bool setAutoStart(bool on);
 
 } // namespace pd::service

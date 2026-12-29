@@ -49,6 +49,17 @@ struct ScHandle {
 	explicit operator bool() const { return h != nullptr; }
 };
 
+// 服务的启动类型；查询失败返回 SERVICE_NO_CHANGE
+DWORD startTypeOf(SC_HANDLE svc) {
+	DWORD needed = 0;
+	QueryServiceConfigW(svc, nullptr, 0, &needed);
+	std::vector<BYTE> buf(needed);
+	auto *cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW *>(buf.data());
+	if (!needed || !QueryServiceConfigW(svc, cfg, needed, &needed))
+		return SERVICE_NO_CHANGE;
+	return cfg->dwStartType;
+}
+
 // 运行一个命令行程序（不显示窗口），返回退出码；启动失败返回 -1
 int runHidden(const std::wstring &cmdline) {
 	std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
@@ -209,11 +220,52 @@ DWORD pickSession(bool &remote) {
 	return rdp;
 }
 
+// 有没有用户登录着（锁屏、断开的远程桌面也算）；查不到时当作有
+bool anyUserLoggedOn() {
+	WTS_SESSION_INFOW *list = nullptr;
+	DWORD count = 0;
+	if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &list, &count))
+		return true;
+	bool found = false;
+	for (DWORD i = 0; i < count && !found; ++i) {
+		wchar_t *user = nullptr;
+		DWORD bytes = 0;
+		if (list[i].SessionId != 0 &&
+		    WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, list[i].SessionId, WTSUserName, &user,
+		                                &bytes)) {
+			found = user && *user;
+			WTSFreeMemory(user);
+		}
+	}
+	WTSFreeMemory(list);
+	return found;
+}
+
+// 开机以来睡眠、休眠的总时间（毫秒）
+int64_t suspendedMs() {
+	ULONGLONG unbiased = 0; // 不含睡眠和休眠，单位 100 纳秒
+	QueryUnbiasedInterruptTime(&unbiased);
+	return int64_t(GetTickCount64()) - int64_t(unbiased / 10000);
+}
+
 void supervise() {
 	Agent agent;
 	int failures = 0;
 	auto nextLaunch = Clock::now();
+	int64_t suspended = suspendedMs();
+	bool userBefore = anyUserLoggedOn();
 	for (;;) {
+		// Windows 的“快速启动”关机时只注销用户，服务随内核一起休眠，下次开机接着运行，
+		// 不管启动类型是什么。所以关掉了开机自动启动时，要自己认出这种开机并停下：
+		// 刚从休眠恢复，而休眠前已经没有用户登录（平时的睡眠、休眠不会注销用户）。
+		const int64_t suspendedNow = suspendedMs();
+		if (suspendedNow - suspended > 1000 && !userBefore && !autoStart()) {
+			log("[服务] 快速启动后恢复运行，但开机自动启动已关闭，服务停止");
+			break;
+		}
+		suspended = suspendedNow;
+		userBefore = anyUserLoggedOn();
+
 		bool remote = false;
 		const DWORD session = pickSession(remote);
 		if (agent.process && agent.session != session) {
@@ -238,7 +290,7 @@ void supervise() {
 			CloseHandle(agent.quit);
 			agent = Agent{};
 			if (code == DWORD(kExitUserQuit)) {
-				log("[服务] 用户在托盘里退出了 PocketDesk，服务停止（下次开机或再打开 PocketDesk 时启动）");
+				log("[服务] 用户在托盘里退出了 PocketDesk，服务停止（再打开 PocketDesk 时启动）");
 				break;
 			}
 			if (code == DWORD(kExitRestart)) {
@@ -390,7 +442,10 @@ int install(const std::filesystem::path &exe, const std::filesystem::path &dataD
 	ScHandle svc(OpenServiceW(scm.h, kName, SERVICE_ALL_ACCESS));
 	if (svc) {
 		stopService(svc.h);
-		if (!ChangeServiceConfigW(svc.h, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+		// 升级时保留用户的选择：关掉了开机自动启动的，不要又打开
+		const DWORD startType = startTypeOf(svc.h) == SERVICE_DEMAND_START ? SERVICE_DEMAND_START
+		                                                                  : SERVICE_AUTO_START;
+		if (!ChangeServiceConfigW(svc.h, SERVICE_WIN32_OWN_PROCESS, startType, SERVICE_ERROR_NORMAL,
 		                          binPath.c_str(), nullptr, nullptr, nullptr, L"LocalSystem", nullptr,
 		                          kDisplayName)) {
 			log("更新服务配置失败（错误 {}）", GetLastError());
@@ -414,10 +469,11 @@ int install(const std::filesystem::path &exe, const std::filesystem::path &dataD
 	fa.cActions = 3;
 	fa.lpsaActions = actions;
 	ChangeServiceConfig2W(svc.h, SERVICE_CONFIG_FAILURE_ACTIONS, &fa);
-	// 在默认权限上加一条：已登录的用户（IU）可以启动服务，这样在托盘里退出后，从开始菜单打开 PocketDesk 就能恢复
+	// 在默认权限上加一条：已登录的用户（IU）可以启动服务，这样在托盘里退出后，从开始菜单打开 PocketDesk 就能恢复；
+	// SYSTEM 比默认多一项 DC（修改配置），托盘菜单里开关开机自动启动要用
 	PSECURITY_DESCRIPTOR sd = nullptr;
 	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-	        L"D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)"
+	        L"D:(A;;CCDCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)"
 	        L"(A;;CCLCSWLOCRRC;;;SU)",
 	        SDDL_REVISION_1, &sd, nullptr)) {
 		SetServiceObjectSecurity(svc.h, DACL_SECURITY_INFORMATION, sd);
@@ -486,6 +542,25 @@ bool start() {
 	if (!StartServiceW(svc.h, 0, nullptr) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)
 		return false;
 	return waitForState(svc.h, SERVICE_RUNNING, 10000);
+}
+
+bool autoStart() {
+	ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+	ScHandle svc(scm ? OpenServiceW(scm.h, kName, SERVICE_QUERY_CONFIG) : nullptr);
+	return svc && startTypeOf(svc.h) == SERVICE_AUTO_START;
+}
+
+bool setAutoStart(bool on) {
+	ScHandle scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+	ScHandle svc(scm ? OpenServiceW(scm.h, kName, SERVICE_CHANGE_CONFIG) : nullptr);
+	if (!svc || !ChangeServiceConfigW(svc.h, SERVICE_NO_CHANGE, on ? SERVICE_AUTO_START : SERVICE_DEMAND_START,
+	                                  SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+	                                  nullptr)) {
+		log("{}开机自动启动失败（错误 {}）", on ? "打开" : "关闭", GetLastError());
+		return false;
+	}
+	log("已{}开机自动启动", on ? "打开" : "关闭");
+	return true;
 }
 
 } // namespace pd::service

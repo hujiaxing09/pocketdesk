@@ -774,6 +774,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 		if (agent)
 			exitCode = service::kExitUserQuit; // 告诉服务也停下
 	};
+	if (agent) {
+		cb.autoStart = [] { return service::autoStart(); };
+		cb.onSetAutoStart = [&](bool on) {
+			if (!service::setAutoStart(on))
+				tray.notify(L"设置没有改成", L"修改开机自动启动失败，详见日志。");
+			else if (!on)
+				tray.notify(L"已关闭开机自动启动", L"下次开机后，要从开始菜单打开 PocketDesk，手机才能连接。");
+		};
+	}
 	tray.create(instance, cb);
 
 	// 由服务启动时：服务要求退出、服务进程没了、或者本机 IP 变了（证书要包含新 IP，重启一次）
